@@ -198,7 +198,7 @@ T["admin_mapi.html"] = """{% extends 'abase.html' %}{% block c %}{% set page2='c
 <div class=card><h3>{{ic('key',20)}} Connect</h3>
 <p class=mu>Enter the server URL and the API token of your account on the main panel. Connect works with the token only.</p>
 <form method=post><input type=hidden name=action value=save>
-<p class=mu>Server URL</p><input name=base value="{{base}}" style="width:100%" required placeholder="https://official-seller-4.onrender.com">
+<p class=mu>Server URL</p><input name=base value="{{base}}" style="width:100%" required placeholder="https://your-site.up.railway.app">
 <p class=mu>API Token{% if tail %} &mdash; saved (ends with <code>{{tail}}</code>). Leave empty to keep it.{% endif %}</p>
 <input name=token type=password autocomplete=off placeholder="Paste your API token" style="width:100%" {{'' if tail else 'required'}}>
 <button class=g style="margin-top:12px">{{ic('check')}} Save &amp; Connect</button></form></div>

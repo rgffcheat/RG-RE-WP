@@ -1,5 +1,5 @@
 """
-OFFICIAL SELLER - Telegram bot (runs INSIDE the website, no separate hosting needed).
+LICENSEPANEL - Telegram bot (runs INSIDE the website, no separate hosting needed).
 
 What it does
   * Sends login codes (6 digit) to resellers
@@ -121,9 +121,9 @@ class Bot:
         try:
             return str(b() if callable(b) else b)
         except Exception:
-            return "OFFICIAL SELLER"
+            return "LICENSEPANEL"
 
-    def __init__(self, get_token, get_admin, on_device, brand="OFFICIAL SELLER", on_claim=None, on_seen=None,
+    def __init__(self, get_token, get_admin, on_device, brand="LICENSEPANEL", on_claim=None, on_seen=None,
                  packs=None, prem_on=None, get_overrides=None, on_link=None):
         self.on_link = on_link              # (chat_id, token, from_dict) -> (ok, html text)  (/start link_<token>)
         self.get_token = get_token          # () -> bot token (str)

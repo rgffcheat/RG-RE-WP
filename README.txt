@@ -382,7 +382,7 @@ LOGO: Admin > Logo & Theme: add / replace / remove the picture shown in the menu
 LIGHT / DARK: sun/moon button at the top of every page (saved per browser). Admin sets the default look.
 
 ---- v12 (part 1: name + admin security + users section) ----
-NAME: OFFICIAL SELLER everywhere (panel, bot messages, bot_main). Admin login: ROHIT / 909090.
+NAME: LICENSEPANEL everywhere (panel, bot messages, bot_main). Admin login: ROHIT / 909090.
 ADMIN SECURITY: the admin password alone no longer opens the panel.
   First login (no bot token saved yet): username + password -> "Connect your bot" page -> paste the bot API token (checked with Telegram)
   + admin Chat ID (default is already filled) -> a 6-digit code is sent to that chat -> enter it -> panel.
@@ -465,7 +465,7 @@ TELEGRAM LINK: users who already have a Chat ID are never asked again; only user
 
 ---- v17.9 (website name from the admin panel) ----
 WEBSITE NAME: Admin > Logo & Theme > "Website name": type the new name -> Save. It changes everywhere at once (login page, menu, browser tab,
-  footer, API docs examples, Telegram login codes / alerts / welcome message). "Reset to default" brings back OFFICIAL SELLER. No code edit needed.
+  footer, API docs examples, Telegram login codes / alerts / welcome message). "Reset to default" brings back LICENSEPANEL. No code edit needed.
 
 ---- v17.9 RAILWAY ----
 RAILWAY DEPLOY: Procfile + railway.json (start command) + main.py (so "gunicorn main:app" also works) are included.

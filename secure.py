@@ -1,5 +1,5 @@
 """Private reseller-only security: Telegram link -> new-device code (trusted 30 days) -> login OTP on later logins."""
-import secrets, threading, time, sys
+import html, re, secrets, threading, time, sys
 from flask import request, session, redirect, render_template, flash
 
 TRUST_DAYS, CODE_MIN = 30, 10
@@ -10,6 +10,7 @@ def install(A):
     q, esc = A.q, A.esc
     for sql in ("CREATE TABLE IF NOT EXISTS sec_code(rid INTEGER PRIMARY KEY,h TEXT,exp INTEGER,tries INTEGER)",
                 "CREATE TABLE IF NOT EXISTS sec_trust(rid INTEGER,dev TEXT,fp TEXT,exp INTEGER,PRIMARY KEY(rid,dev))",
+                "CREATE TABLE IF NOT EXISTS sec_contact(rid INTEGER PRIMARY KEY,tg_user TEXT)",
                 "CREATE TABLE IF NOT EXISTS sec_pref(rid INTEGER PRIMARY KEY,otp_off INTEGER)",
                 "CREATE TABLE IF NOT EXISTS sec_log(id INTEGER PRIMARY KEY,ts INTEGER,who TEXT,kind TEXT,ip TEXT,loc TEXT,ua TEXT)"):
         with A.app.app_context():
@@ -70,6 +71,26 @@ def install(A):
         log(r, "code sent (%s)" % p["kind"], i)
         return True
 
+    def contact_of(rid):
+        x = q("SELECT tg_user FROM sec_contact WHERE rid=?", (rid,), one=True)
+        return x["tg_user"] if x else ""
+
+    def check_contact(chat, name):
+        """Error text, or '' when fine. Telegram itself confirms the username belongs to this Chat ID."""
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", name):
+            return "Enter your real Telegram username, for example @yourname."
+        try:
+            import requests
+            j = requests.get("https://api.telegram.org/bot%s/getChat" % A.bot.get_token(), params={"chat_id": chat}, timeout=6).json()
+        except Exception:
+            return ""
+        if not j.get("ok"):
+            return ""
+        real = j["result"].get("username") or ""
+        if real.lower() != name.lower():
+            return "This username does not match your Chat ID. Set a username in Telegram and enter that exact one."
+        return ""
+
     def after_password(r, dev):
         session.clear()
         chat = (r["tg_chat"] or "").strip()
@@ -77,10 +98,10 @@ def install(A):
         trusted = bool(chat and t and t["exp"] > time.time() and t["fp"] == A.pw_fp(r))
         off = q("SELECT otp_off FROM sec_pref WHERE rid=?", (r["id"],), one=True)
         p = dict(rid=r["id"], dev=dev, ts=int(time.time()), kind="login" if trusted else "device", chat=chat)
-        if trusted and off and off["otp_off"]:
+        if trusted and off and off["otp_off"] and contact_of(r["id"]):
             return enter(r, p)
         session["sec_pre"] = p
-        if not chat:
+        if not chat or not contact_of(r["id"]):
             return "/login/link"
         return "/login/code" if new_code(r, p) else "/login/link"
 
@@ -122,13 +143,15 @@ def install(A):
                 flash("Chat ID must be numbers only.", "err")
             elif q("SELECT 1 FROM resellers WHERE tg_chat=? AND id<>? AND deleted=0", (chat, r["id"]), one=True):
                 flash("This Telegram account is linked to another account.", "err")
+            elif not contact_of(r["id"]) and (bad := check_contact(chat, request.form.get("tg_user", "").strip().lstrip("@"))):
+                flash(bad, "err")
             else:
-                p = dict(p, chat=chat)
+                p = dict(p, chat=chat, contact=request.form.get("tg_user", "").strip().lstrip("@"))
                 session["sec_pre"] = p
                 if new_code(r, p):
                     return redirect("/login/code")
         return render_template("sec_link.html", title="Link Telegram", who=r["username"], uid=r["id"],
-                               linked=bool(saved), bot_name=A.tg_bot_username())
+                               linked=bool(saved), has_contact=bool(contact_of(r["id"])), bot_name=A.tg_bot_username())
 
     @A.app.route("/login/code", methods=["GET", "POST"])
     def sec_code():
@@ -145,6 +168,8 @@ def install(A):
             elif A.same(c["h"], A.otp_hash(r["id"], request.form.get("code", "").strip().upper())):
                 q("DELETE FROM sec_code WHERE rid=?", (r["id"],), commit=True)
                 q("UPDATE resellers SET tg_chat=? WHERE id=?", (p["chat"], r["id"]), commit=True)   # saved only after proof
+                if p.get("contact"):
+                    q("INSERT OR REPLACE INTO sec_contact(rid,tg_user) VALUES(?,?)", (r["id"], p["contact"]), commit=True)
                 return redirect(enter(r, p))
             else:
                 q("UPDATE sec_code SET tries=tries+1 WHERE rid=?", (r["id"],), commit=True)
@@ -181,6 +206,43 @@ def install(A):
         if session.get("rid") and not session.get("sec"):
             session.clear()
 
+    A.app.jinja_env.globals.update(contact_of=contact_of)
+
+    # ---- admin copies only: a "Contact" line under the reseller's name (purchase, login, balance, delivery failed ...)
+    who_re = re.compile(r"(?:(?:Reseller|Buyer|User|Bought by):(?:</b>)?\s*(?:<b>)?|^\U0001F464 <b>)([^<\n]+)")
+
+    def with_contact(text):
+        out, done = [], set()
+        for line in text.split("\n"):
+            out.append(line)
+            m = who_re.search(line)
+            if not m:
+                continue
+            name = html.unescape(m.group(1)).split(" (")[0].strip()
+            with A.app.app_context():
+                r = q("SELECT id,tg_chat FROM resellers WHERE username=? AND deleted=0", (name,), one=True)
+                if not r or r["id"] in done:
+                    continue
+                done.add(r["id"])
+                u, chat = contact_of(r["id"]), (r["tg_chat"] or "").strip()
+            if u:
+                out.append("\U0001F4E9 <b>Contact:</b> @%s" % u)
+            elif chat:
+                out.append('\U0001F4E9 <b>Contact:</b> <a href="tg://user?id=%s">Open chat</a>' % chat)
+            else:
+                out.append("\U0001F4E9 <b>Contact:</b> not added yet")
+        return "\n".join(out)
+
+    raw_send = A.bot._send
+
+    def _send(chat_id, text, buttons):
+        try:
+            if str(chat_id) == str(A.tg_admin()):
+                text = with_contact(text)
+        except Exception as e:
+            print("[contact] %s" % type(e).__name__)
+        return raw_send(chat_id, text, buttons)
+    A.bot._send = _send
     A.next_step = lambda r, dev, fresh=False: after_password(r, dev)
     A.signup_on = lambda: False
     A.google_on = lambda: False
@@ -190,11 +252,11 @@ def install(A):
     head = T["login.html"].split("<body>")[0] + "<body><main class='hud login'><section class=panel><div class=in>"
     head += "{% with m=get_flashed_messages(with_categories=true) %}{% for c,t in m %}<div class='flash {{c}}'>{{t}}</div>{% endfor %}{% endwith %}"
     foot = "<a class=alt href='/login/cancel'>Back to login</a></div></section></main></body></html>"
-    T["sec_link.html"] = head + """<h1>Link Telegram</h1><p class=lead>{% if linked %}The code could not be sent. Open the bot, press START, then try again.{% else %}<b>Your account is not linked with Telegram.</b>{% endif %}</p>
+    T["sec_link.html"] = head + """<h1>Link Telegram</h1><p class=lead>{% if linked and not has_contact %}Add your Telegram username so we can contact you.{% elif linked %}The code could not be sent. Open the bot, press START, then try again.{% else %}<b>Your account is not linked with Telegram.</b>{% endif %}</p>
 <p>Username: <b>{{who}}</b><br>User ID: <b>{{uid}}</b></p>
 {% if not linked %}<p class=lead>1. Open our bot{% if bot_name %} @{{bot_name}}{% endif %} and press START.<br>2. Copy the Chat ID it shows.<br>3. Paste it below.</p>{% endif %}
 {% if bot_name %}<a class=mk href="https://t.me/{{bot_name}}" target=_blank rel=noopener>Open Telegram bot</a>{% endif %}
-<form method=post>{% if not linked %}<label class=mono for=c>Telegram Chat ID</label><div class=fld><input id=c name=chat_id inputmode=numeric required placeholder="Paste Chat ID"></div>{% endif %}<button class=cta>Send code</button></form>""" + foot
+<form method=post>{% if not linked %}<label class=mono for=c>Telegram Chat ID</label><div class=fld><input id=c name=chat_id inputmode=numeric required placeholder="Paste Chat ID"></div>{% endif %}{% if not has_contact %}<label class=mono for=tu>Telegram Username (for support)</label><div class=fld><input id=tu name=tg_user required autocapitalize=off placeholder="@yourusername"></div><p class=lead>Enter your real Telegram username. If there is any problem with your account, our support team will contact you there.</p>{% endif %}<button class=cta>Send code</button></form>""" + foot
     T["sec_code.html"] = head + """<h1>{{'Verify this device' if kind=='device' else 'Login OTP'}}</h1><p class=lead>Enter the code sent to Telegram {{mask}}.</p>
 <form method=post><div class=fld><input name=code required autofocus autocomplete=one-time-code autocapitalize=characters maxlength=8 placeholder="Paste code" aria-label="Code"></div><button class=cta>Verify</button></form>
 <form method=post><input type=hidden name=action value=resend><button class="cta">Resend code</button></form>""" + foot
@@ -203,6 +265,7 @@ def install(A):
     s = T["settings.html"]
     k = s.rindex("{% endblock %}")
     T["settings.html"] = s[:k] + card + s[k:]
+    T["admin_accounts.html"] = T["admin_accounts.html"].replace("<td>{{x.username}}", "<td>{{x.username}}{% if contact_of(x.id) %}<br><a href='https://t.me/{{contact_of(x.id)}}' target=_blank rel=noopener>@{{contact_of(x.id)}}</a>{% endif %}", 1)
     T["sec_log.html"] = """{% extends 'abase.html' %}{% block c %}<h2>Login log</h2><div class="card tw"><table><tr><th>Time</th><th>Reseller</th><th>Event</th><th>IP</th><th>Location</th><th>Device</th></tr>
 {% for x in rows %}<tr><td>{{fmt_ts(x.ts)}}</td><td>{{x.who}}</td><td>{{x.kind}}</td><td><code>{{x.ip}}</code></td><td>{{x.loc}}</td><td class=mu>{{x.ua}}</td></tr>{% else %}<tr><td colspan=6>No logins yet</td></tr>{% endfor %}</table></div>{% endblock %}"""
     T["abase.html"] = T["abase.html"].replace('<a href="/admin/backup"', '<a href="/admin/login-log">Login Log</a><a href="/admin/backup"', 1)

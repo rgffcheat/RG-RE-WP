@@ -60,7 +60,7 @@ sub("admin_products.html", "<div class=card><h3>Add Product</h3>",
 <button class=o name=dir value=top title="Top">&#8648;</button><button class=o name=dir value=up title="Up">&#9650;</button><button class=o name=dir value=down title="Down">&#9660;</button></form></div>{% endfor %}</div>{% endif %}
 <div class=card><h3>Add Product</h3>""")
 
-# ---- site name OFFICIAL SELLER in every browser tab title
+# ---- site name LICENSEPANEL in every browser tab title
 for _k in ("rbase.html", "abase.html"):
     T[_k] = T[_k].replace("Reseller Panel</title>", "{{BRAND}}</title>", 1).replace("<title>Admin</title>", "<title>{{BRAND}} - Admin</title>", 1)
 if "<title>Access blocked</title>" in T["blocked.html"]:

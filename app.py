@@ -180,7 +180,7 @@ def _download_direct_audio(raw_url):
 TG_BOT_TOKEN = ""   # NEVER write the bot token here (GitHub leak!). Set it in Admin > Telegram. Optional backup: Render env TG_BOT_TOKEN
 TG_ADMIN_ID = "6739795427"      # default admin Chat ID (not secret). Admin > Telegram can change it any time
 EMOJI_PACKS = [x for x in (os.environ.get("EMOJI_PACKS") or "RGCHEAT99,botd3,NewsEmoji").replace(" ", "").split(",") if x]   # premium emoji packs (first = highest priority)
-BRAND = "OFFICIAL SELLER"      # name shown on login + panel header
+BRAND = "LICENSEPANEL"      # name shown on login + panel header
 CURRENCY = "₹"         # symbol shown before money amounts (all prices are INR)
 DEFAULT_API_BASE = "https://adminshops.com/api/v1"   # TAHIR API SYSTEM server (fixed - only the token is entered in Admin)
 DEFAULT_VSH_BASE = "https://whitexmodz.store/api/v1"   # VIP SELLER HUB API (base URL can be changed in Admin > VIP Seller Hub)
@@ -1894,6 +1894,8 @@ def reseller_required(f):
         r = q("SELECT * FROM resellers WHERE id=?", (session["rid"],), one=True)
         if not r or not r["active"] or r["deleted"] or acct_blocked(r):
             session.clear()
+            if r and not r["deleted"]:
+                flash(banuser.message(r), "err")
             return redirect("/login")
         if session.get("pwh") and session["pwh"] != pw_fp(r):     # password was changed elsewhere
             session.clear()
@@ -2794,8 +2796,7 @@ def do_login():
         for r in q("SELECT * FROM resellers WHERE lower(username)=lower(?) AND deleted=0", (u,)):
             if check_password_hash(r["pw"], raw) or (pw != raw and check_password_hash(r["pw"], pw)):
                 if not r["active"] or acct_blocked(r):
-                    flash("Your account is disabled. Please contact admin." if not r["parent_id"] else
-                          "Your account is disabled. Please contact the person who gave you this account.", "err")
+                    flash(banuser.message(r), "err")
                     break
                 if r["role"] == "user":                    # private site: resellers only
                     flash("This panel is only for resellers.", "err")
@@ -7194,6 +7195,16 @@ import money  # noqa: E402
 money.install(sys.modules[__name__])
 import notify  # noqa: E402
 notify.install(sys.modules[__name__])
+
+import banuser  # noqa: E402
+banuser.install(sys.modules[__name__])
+import templates_ui10  # noqa: E402  (after every module has added its pages)
+templates_ui10.apply(TEMPLATES)
+
+with app.app_context():                 # one-time rename; the admin panel can still change the name later
+    if get_setting("brand_v39", "") != "1":
+        set_setting("site_name", "")
+        set_setting("brand_v39", "1")
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
