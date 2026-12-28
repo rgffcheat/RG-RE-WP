@@ -3825,14 +3825,17 @@ def api_products():
 @app.route("/api/v1/purchase", methods=["POST"])
 @api_guard
 def api_purchase():
-    d = request.get_json(silent=True) or request.form
+    # accept a normal form, or JSON even when the bot forgot the Content-Type header
+    d = request.form if request.form else request.get_json(force=True, silent=True)
     try:
         pid = int(d.get("plan_id"))
     except Exception:
+        print("[api purchase] user=%s failed: plan_id missing or not a number" % request.r["username"], flush=True)
         return jsonify(success=False, error="plan_id required"), 400
     try:
         res = buy(request.r["id"], pid, via="api")
     except ValueError as e:
+        print("[api purchase] user=%s plan_id=%s failed: %s" % (request.r["username"], pid, e), flush=True)
         code = 402 if "Insufficient" in str(e) else 400
         return jsonify(success=False, error=str(e)), code
     return jsonify(success=True, key=res["key"], product=res["product"], plan=res["plan"],
