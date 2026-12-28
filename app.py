@@ -706,7 +706,7 @@ def vsh_markups():
 
 
 def api_enabled(source):
-    key = "api_%s_enabled" % (source if source in ("vsh", "lic", "elite") else "tahir")
+    key = "api_%s_enabled" % (source if source in ("vsh", "lic", "elite", "ofc") else "tahir")
     return get_setting(key, "1") != "0"
 
 
@@ -1059,6 +1059,163 @@ def lic_generate_key(plan_id, idem=""):
     return key
 
 
+# ---- OFFICIAL API (licensepanel.shop style: header X-API-Key, GET /api/v1/connect | balance | products?ids=1,4, POST /api/v1/purchase)
+def ofc_base():
+    return (get_setting("ofc_base") or "https://officialreseller.shop").strip().rstrip("/")
+
+
+def ofc_token():
+    return (get_setting("ofc_token") or "").strip()
+
+
+def ofc_rate():
+    """Multiplier applied to the prices of this API (1 = prices are already in INR)."""
+    r = num(get_setting("ofc_rate", "1"), 1.0)
+    return r if r > 0 else 1.0
+
+
+def ofc_markups():
+    mr, mu = markups()
+    return (max(num(get_setting("ofc_markup_reseller", "%g" % mr), mr), 0.0),
+            max(num(get_setting("ofc_markup_user", "%g" % mu), mu), 0.0))
+
+
+def ofc_ids():
+    """Product IDs the admin wants to see (empty list = ALL products)."""
+    out = []
+    for x in re.split(r"[\s,;]+", get_setting("ofc_ids") or ""):
+        if x.isdigit() and int(x) not in out:
+            out.append(int(x))
+    return out
+
+
+def ofc_visible(cat):
+    """Products of a catalog that match the Product IDs the admin typed (nothing typed = all products)."""
+    ids = {str(i) for i in ofc_ids()}
+    prods = (cat or {}).get("products") or []
+    return [p for p in prods if str(p.get("product_id")) in ids] if ids else list(prods)
+
+
+def ofc_call(path, params=None, method="GET", body=None, _retried=False):
+    """Call the Official API. Never retries a purchase; a timeout after the POST is reported as ProvUnknown."""
+    tok, base = ofc_token(), ofc_base()
+    if not base:
+        raise ValueError("Server link not set (Admin > Official API)")
+    if not tok:
+        raise ValueError("API token not set (Admin > Official API)")
+    headers = {"X-API-Key": tok, "Accept": "application/json"}
+    try:
+        if method.upper() == "GET":
+            r = requests.get(base + path, params=params or {}, headers=headers, timeout=30)
+        else:
+            r = requests.post(base + path, json=body or {}, headers=headers, timeout=90)
+    except requests.ConnectTimeout:
+        raise ValueError("Official API not reachable (timeout) - check the server link")
+    except requests.ConnectionError:
+        raise ValueError("Official API not reachable - check the server link")
+    except requests.Timeout:
+        if method.upper() == "GET":
+            raise ValueError("The Official API took too long to answer")
+        raise ProvUnknown("The Official API took too long to answer")
+    try:
+        j = r.json()
+    except ValueError:
+        raise ValueError("Official API HTTP %s (not JSON) - check the server link" % r.status_code)
+    if not isinstance(j, dict):
+        raise ValueError("Official API HTTP %s (unexpected answer)" % r.status_code)
+    err = str(j.get("error") or j.get("message") or "")[:150]
+    if r.status_code == 401:
+        raise ValueError(err or "Token invalid or revoked")
+    if r.status_code == 403:
+        raise ValueError(err or "Forbidden (IP not allowed?)")
+    if r.status_code == 429:
+        if not _retried and method.upper() == "GET":
+            time.sleep(5)
+            return ofc_call(path, params, method, body, _retried=True)
+        raise ValueError(err or "Rate limit reached - try again in a minute")
+    if r.status_code >= 500:
+        raise ValueError("Server error %s: %s" % (r.status_code, err or "try again"))
+    return j
+
+
+def ofc_status():
+    """Connect test = GET /api/v1/connect -> remembered in settings."""
+    raw = None
+    try:
+        raw = ofc_call("/api/v1/connect")
+        if not raw.get("connected"):
+            raise ValueError(str(raw.get("message") or raw.get("error") or "Not connected")[:150])
+        bal = _first_num(raw, ("balance",))
+        if bal is None:
+            bal = _first_num(ofc_call("/api/v1/balance"), ("balance",))
+        st = dict(ok=True, balance=bal if bal is not None else 0.0, has_bal=bal is not None, msg="Connect successful",
+                  cur="INR", username=str(raw.get("username") or ""))
+    except Exception as e:
+        st = dict(ok=False, msg=str(e)[:150])
+    st["ts"] = int(time.time())
+    st["raw"] = json.dumps(raw, ensure_ascii=False)[:1500] if raw is not None else ""
+    set_setting("ofc_status", json.dumps(st))
+    return st
+
+
+def ofc_load_catalog(refresh=False):
+    """Products of the Official API (GET /api/v1/products, optionally only the IDs saved in ofc_ids). Cached in settings."""
+    if not refresh:
+        try:
+            cached = json.loads(get_setting("ofc_catalog"))
+            if isinstance(cached, dict) and isinstance(cached.get("products"), list) and cached.get("products"):
+                return cached
+        except (ValueError, TypeError):
+            pass
+    raw = ofc_call("/api/v1/products")          # always the FULL list: stock / price checks of imported plans need it
+    if raw.get("success") is False or raw.get("ok") is False:
+        raise ValueError(str(raw.get("error") or raw.get("message") or "Request failed")[:150])
+    rate = ofc_rate()
+    groups = []
+    for n, p in enumerate(raw.get("products") or [], 1):
+        if not isinstance(p, dict):
+            continue
+        pid = p.get("product_id", p.get("id", n))
+        gname = str(p.get("name") or p.get("product_name") or "Product %s" % pid).strip()
+        plans = []
+        for v in p.get("plans") or []:
+            if not isinstance(v, dict) or v.get("plan_id", v.get("id")) in (None, ""):
+                continue
+            vid = str(v.get("plan_id", v.get("id"))).strip()
+            api_price = _first_num(v, ("price", "cost", "amount")) or 0.0
+            vdays, vhours, vname = duration_parts(v.get("name") or v.get("duration") or ("Plan %s" % vid), v)
+            stock = v.get("stock", v.get("available", v.get("in_stock")))
+            avail = True if stock in (None, "") else (str(stock).lower() not in ("0", "false", "no", "out", "unavailable"))
+            plans.append(dict(plan_id=vid, name=vname, days=vdays, hours=vhours, price=round(api_price * rate, 2),
+                              api_price=api_price, available=avail))
+        if plans:
+            groups.append(dict(product_id=str(pid), name=gname, plans=plans))
+    obj = dict(ts=int(time.time()), products=groups, product_count=len(groups),
+               variant_count=sum(len(x["plans"]) for x in groups),
+               raw_preview=(json.dumps(raw, ensure_ascii=False)[:3500] if not groups else ""))
+    set_setting("ofc_catalog", json.dumps(obj))
+    api_mark_seen("ofc", obj)
+    return obj
+
+
+def ofc_generate_key(plan_id, idem=""):
+    """Buy exactly ONE key (POST /api/v1/purchase). Never retried: a timeout = outcome unknown (ProvUnknown)."""
+    try:
+        pid = int(str(plan_id).strip())
+    except ValueError:
+        pid = str(plan_id).strip()
+    r = ofc_call("/api/v1/purchase", method="POST", body={"plan_id": pid})
+    if not r.get("success"):
+        raise ValueError(str(r.get("error") or r.get("message") or "failed")[:150])
+    key = r.get("key")
+    if isinstance(key, str) and key.strip():
+        return key.strip()
+    key = _extract_vsh_key(r)
+    if not key:
+        raise ValueError("Official API did not return a key. Raw response: %s" % json.dumps(r, ensure_ascii=False)[:180])
+    return key
+
+
 # ---- ELITE API (EliteHaxX reseller API: header X-API-Key = ehx_..., GET /me | /products, POST /accounts with Idempotency-Key)
 def elite_base():
     b = (get_setting("elite_base") or "").strip().rstrip("/")
@@ -1376,7 +1533,7 @@ def catalog(rid, with_unl=False):
     out = []
     user = role_of(rid) == "user"
     pro = role_of(rid) == "pro"
-    en = {"tahir": api_enabled("tahir"), "vsh": api_enabled("vsh"), "lic": api_enabled("lic"), "elite": api_enabled("elite")}
+    en = {"tahir": api_enabled("tahir"), "vsh": api_enabled("vsh"), "lic": api_enabled("lic"), "ofc": api_enabled("ofc"), "elite": api_enabled("elite")}
     stock = {r[0]: r[1] for r in q("SELECT plan_id, COUNT(*) FROM stock WHERE used=0 GROUP BY plan_id")}
     me_ = q("SELECT parent_id FROM resellers WHERE id=?", (rid,), one=True)
     par = int(me_["parent_id"] or 0) if (me_ and not user) else 0          # sub-reseller: price = parent's price + his markup
@@ -1393,7 +1550,7 @@ def catalog(rid, with_unl=False):
         plans = []
         for pl in by_prod.get(p["id"], []):
             src = (pl["prov_src"] or "").lower()
-            if pl["mode"] == "provider" and (src not in ("tahir", "vsh", "lic", "elite") or not en.get(src, True)) and not stock.get(pl["id"], 0):
+            if pl["mode"] == "provider" and (src not in ("tahir", "vsh", "lic", "elite", "ofc") or not en.get(src, True)) and not stock.get(pl["id"], 0):
                 continue
             gone = pl["mode"] == "provider" and not stock.get(pl["id"], 0) and aiextra.out_of_stock(src, pl["prov_pid"])
             if user:
@@ -1519,11 +1676,11 @@ def buy(rid, plan_id, via="panel"):
         if mode in ("provider", "api"):
             stock_row = c.execute("SELECT * FROM stock WHERE plan_id=? AND used=0 ORDER BY id LIMIT 1", (plan_id,)).fetchone()
         if mode == "provider" and not stock_row:
-            if not pl["prov_pid"] or provider_src not in ("tahir", "vsh", "lic", "elite"):
+            if not pl["prov_pid"] or provider_src not in ("tahir", "vsh", "lic", "elite", "ofc"):
                 raise ValueError("This plan is not linked to a supported API. Re-import it from the provider.")
             if not api_enabled(provider_src):
                 raise ValueError("%s API is currently OFF. Please choose another provider plan." %
-                                 {"vsh": "VIP Seller Hub", "lic": "License", "elite": "Elite"}.get(provider_src, "Tahir"))
+                                 {"vsh": "VIP Seller Hub", "lic": "License", "elite": "Elite", "ofc": "Official"}.get(provider_src, "Tahir"))
         if mode == "provider" and not stock_row and aiextra.out_of_stock(provider_src, pl["prov_pid"]):
             raise ValueError("Out of stock")
         if stock_row is not None:
@@ -1562,6 +1719,8 @@ def buy(rid, plan_id, via="panel"):
                     key = vsh_generate_key(pl["prov_pid"], idem, pl["prov_meta"] or "")
                 elif provider_src == "lic":
                     key = lic_generate_key(pl["prov_pid"], idem)
+                elif provider_src == "ofc":
+                    key = ofc_generate_key(pl["prov_pid"], idem)
                 elif provider_src == "elite":
                     key = elite_generate_key(pl["prov_pid"], idem)
                 else:
@@ -3839,7 +3998,7 @@ def admin_products():
                     src, mode = mode, "provider"
             if mode is None:
                 pass
-            elif old and mode == "provider" and not epid and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh", "lic", "elite")):
+            elif old and mode == "provider" and not epid and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh", "lic", "elite", "ofc")):
                 flash("This plan is not linked to Tahir, VIP Seller Hub, License API or Elite API. Import it from the correct API first.", "err")
             elif old:
                 same = old["days"] == days and (old["hours"] or 0) == hours
@@ -3875,7 +4034,7 @@ def admin_products():
                         src, mode = mode, "provider"
                     if mode not in ("stock", "api", "random", "provider"):
                         mode = old["mode"] or "stock"
-                    if mode == "provider" and not epid and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh", "lic", "elite")):
+                    if mode == "provider" and not epid and (not old["prov_pid"] or old["prov_src"] not in ("tahir", "vsh", "lic", "elite", "ofc")):
                         n_bad += 1
                         continue
                     same = old["days"] == days and (old["hours"] or 0) == hours
@@ -4923,7 +5082,7 @@ def admin_vsh_products():
             elif st["errors"]:
                 flash("Checked %d plan(s), %d raised. Problem: %s" % (st["checked"], st["changed"], "; ".join(st["errors"])), "err")
             else:
-                flash("VIP Seller Hub: checked %d plan(s). Prices raised: %d." % (st["checked"], st["changed"]), "ok")
+                flash("VIP Seller Hub: checked %d plan(s). Prices changed: %d." % (st["checked"], st["changed"]), "ok")
         return redirect("/admin/vsh/products")
     if request.method == "POST":
         mr = max(num(request.form.get("mk_res"), mr0), 0.0)
@@ -5116,7 +5275,7 @@ def admin_lic_products():
             elif st["errors"]:
                 flash("Checked %d plan(s), %d raised. Problem: %s" % (st["checked"], st["changed"], "; ".join(st["errors"])), "err")
             else:
-                flash("License API: checked %d plan(s). Prices raised: %d." % (st["checked"], st["changed"]), "ok")
+                flash("License API: checked %d plan(s). Prices changed: %d." % (st["checked"], st["changed"]), "ok")
         return redirect("/admin/lic/products")
     if request.method == "POST":
         mr = max(num(request.form.get("mk_res"), mr0), 0.0)
@@ -5238,6 +5397,197 @@ def admin_lic_products():
     return render_template("admin_lic_products.html", groups=groups, cat=cat, mr=mr0, mu=mu0, page="lic",
                            ap=ap_conf_src("lic"), ap_st=ap_st, n_new=sum(1 for g in groups if g["new"]),
                            ids_text=", ".join(map(str, lic_ids())))
+
+
+# ---------------------------------------------------------------- admin: OFFICIAL API (third API: server link + token)
+@app.route("/admin/ofc", methods=["GET", "POST"])
+@admin_required
+def admin_ofc():
+    if request.method == "POST":
+        act = request.form.get("action")
+        if act == "toggle":
+            set_setting("api_ofc_enabled", "0" if api_enabled("ofc") else "1")
+            flash("Official API is now %s." % ("ON" if api_enabled("ofc") else "OFF"), "ok")
+            return redirect("/admin/ofc")
+        if act == "save":
+            base = re.sub(r"/+$", "", request.form.get("base", "").strip())
+            if base and not re.match(r"^https?://[^\s]+$", base):
+                flash("Server link must start with https://", "err")
+                return redirect("/admin/ofc")
+            if base and base != ofc_base():
+                set_setting("ofc_base", base)
+                set_setting("ofc_catalog", "")
+            tok = request.form.get("token", "").strip()
+            if tok and tok != ofc_token():
+                set_setting("ofc_token", tok)
+                set_setting("ofc_catalog", "")            # other account -> old product list is useless
+            rate = num(request.form.get("rate"), ofc_rate())
+            if rate > 0 and rate != ofc_rate():
+                set_setting("ofc_rate", "%g" % rate)
+                set_setting("ofc_catalog", "")
+        st = ofc_status()
+        if st["ok"]:
+            flash("Connect successful (%s) - balance %s" % (st.get("username") or "account", _cur(st["balance"])), "ok")
+        else:
+            flash("Not connected: %s" % st["msg"], "err")
+        return redirect("/admin/ofc")
+    try:
+        st = json.loads(get_setting("ofc_status"))
+    except ValueError:
+        st = None
+    tok = ofc_token()
+    return render_template("admin_ofc.html", tail=tok[-4:] if tok else "", st=st, base=ofc_base(), rate=ofc_rate(),
+                           enabled=api_enabled("ofc"), page="ofc")
+
+
+@app.route("/admin/ofc/products", methods=["GET", "POST"])
+@admin_required
+def admin_ofc_products():
+    mr0, mu0 = ofc_markups()
+    if request.method == "POST" and request.form.get("action") == "set_ids":      # choose which Product IDs to load
+        raw_ids = request.form.get("ids", "")
+        ids = []
+        for x in re.split(r"[\s,;]+", raw_ids):
+            if x.isdigit() and int(x) not in ids:
+                ids.append(int(x))
+        set_setting("ofc_ids", ",".join(map(str, ids)))
+        flash("Showing product IDs: %s" % (", ".join(map(str, ids)) if ids else "ALL products"), "ok")
+        return redirect("/admin/ofc/products")
+    if request.method == "POST" and request.form.get("action") in ("ap_save", "ap_run"):
+        if request.form.get("action") == "ap_save":
+            set_setting("ofc_auto_price_on", "1" if request.form.get("ap_on") else "0")
+            set_setting("ofc_auto_price_pct_reseller", "%g" % max(num(request.form.get("ap_pr"), 5.0), 0.0))
+            set_setting("ofc_auto_price_pct_user", "%g" % max(num(request.form.get("ap_pu"), 5.0), 0.0))
+            flash("Official API auto price saved (%s)." % ("ON" if ap_conf_src("ofc")["on"] else "OFF"), "ok")
+        else:
+            st = auto_price_run(force=True, only="ofc")
+            if st is None:
+                flash("A price check is already running. Try again in a moment.", "err")
+            elif st["errors"]:
+                flash("Checked %d plan(s), %d raised. Problem: %s" % (st["checked"], st["changed"], "; ".join(st["errors"])), "err")
+            else:
+                flash("Official API: checked %d plan(s). Prices changed: %d." % (st["checked"], st["changed"]), "ok")
+        return redirect("/admin/ofc/products")
+    if request.method == "POST":
+        mr = max(num(request.form.get("mk_res"), mr0), 0.0)
+        mu = max(num(request.form.get("mk_user"), mu0), 0.0)
+        set_setting("ofc_markup_reseller", "%g" % mr)
+        set_setting("ofc_markup_user", "%g" % mu)
+        scope = request.form.get("scope")
+        try:
+            cat = ofc_load_catalog(refresh=(scope == "sync"))
+        except Exception as e:
+            flash("Could not load products: %s" % e, "err")
+            return redirect("/admin/ofc/products")
+        rows = {}
+        for p in cat.get("products", []):
+            for pl in p.get("plans") or []:
+                rows[str(pl["plan_id"])] = (p, pl)
+
+        def prices(cost):
+            return round(cost * (1 + mr / 100.0), 2), round(cost * (1 + mu / 100.0), 2)
+        if scope == "sync":
+            n = 0
+            for pl in q("SELECT id, prov_pid FROM plans WHERE prov_src='ofc'"):
+                hit = rows.get(str(pl["prov_pid"]))
+                if hit:
+                    cost = float(hit[1].get("price") or 0)
+                    rp, up = prices(cost)
+                    d_days, d_hours, d_name = duration_parts(hit[1].get("name"), hit[1])
+                    q("UPDATE plans SET name=?, days=?, hours=?, cost=?, price=?, user_price=? WHERE id=?",
+                      (d_name, d_days, d_hours, cost, rp, up, pl["id"]), commit=True)
+                    n += 1
+            flash("Prices updated for %d imported plan(s): reseller +%g%%, user +%g%%." % (n, mr, mu), "ok")
+            return redirect("/admin/ofc/products")
+        vis = ofc_visible(cat)
+        if scope == "all":
+            ids = [str(pl["plan_id"]) for p in vis for pl in p.get("plans") or []]
+        elif (scope or "").startswith("g:"):
+            gid = scope[2:]
+            ids = [str(pl["plan_id"]) for p in vis if str(p.get("product_id")) == gid
+                   for pl in p.get("plans") or []]
+        else:
+            ids = []
+            for gid in request.form.getlist("gid"):
+                for p in vis:
+                    if str(p.get("product_id")) == gid:
+                        ids.extend(str(pl["plan_id"]) for pl in p.get("plans") or [])
+            ids.extend(str(x) for x in request.form.getlist("pid") if str(x) in rows)
+            ids = [x for n_, x in enumerate(ids) if x in rows and x not in ids[:n_]]
+        if not ids:
+            flash("Nothing selected. Tick the products / plans you want to add.", "err")
+            return redirect("/admin/ofc/products")
+        overwrite = bool(request.form.get("overwrite"))
+        new_pl = upd = skip = new_pr = 0
+        for pid in ids:
+            p, pl = rows[pid]
+            cost = float(pl.get("price") or 0)
+            rp, up = prices(cost)
+            ex = q("SELECT id FROM plans WHERE prov_pid=? AND prov_src='ofc'", (str(pid),), one=True)
+            if ex:
+                d_days, d_hours, d_name = duration_parts(pl.get("name"), pl)
+                if overwrite:
+                    q("UPDATE plans SET name=?, days=?, hours=?, cost=?, price=?, user_price=? WHERE id=?",
+                      (d_name, d_days, d_hours, cost, rp, up, ex["id"]), commit=True)
+                    upd += 1
+                else:
+                    q("UPDATE plans SET name=?, days=?, hours=? WHERE id=?", (d_name, d_days, d_hours, ex["id"]), commit=True)
+                    skip += 1
+                continue
+            pname = (p.get("name") or "Product").strip()
+            pr = q("SELECT id FROM products WHERE lower(name)=lower(?) OR lower(src_name)=lower(?) ORDER BY id",
+                   (pname, pname), one=True)
+            if pr:
+                prid = pr["id"]
+            else:
+                prid = q("INSERT INTO products(name,src_name,pos) VALUES(?,?,?)", (pname, pname, next_prod_pos()), commit=True)
+                new_pr += 1
+            days, hours, name = duration_parts(pl.get("name"), pl)
+            q("INSERT INTO plans(product_id,name,days,hours,price,user_price,cost,mode,prov_pid,prov_src,prov_meta) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+              (prid, name, max(days, 1), hours, rp, up, cost, "provider", pid, "ofc", ""), commit=True)
+            new_pl += 1
+        flash("Added %d plan(s) (%d new product(s)). Prices updated: %d. Already there (skipped): %d."
+              % (new_pl, new_pr, upd, skip), "ok")
+        return redirect("/admin/ofc/products")
+    cat, err = None, None
+    try:
+        stale = True
+        try:
+            stale = time.time() - int(json.loads(get_setting("ofc_catalog")).get("ts") or 0) > 300
+        except (ValueError, AttributeError, TypeError):
+            pass
+        fresh = bool(request.args.get("refresh")) or stale
+        cat = ofc_load_catalog(refresh=fresh)
+        if fresh and ap_conf_src("ofc")["on"]:
+            try:
+                auto_price_run(only="ofc", cats={"ofc": cat})
+            except Exception as e:
+                print("[auto-price ofc] %s" % e)
+    except Exception as e:
+        err = str(e)
+        try:
+            cat = json.loads(get_setting("ofc_catalog"))
+        except ValueError:
+            cat = None
+    if err:
+        flash("Could not load products: %s" % err, "err")
+    mine = {str(r["prov_pid"]): r for r in q("SELECT prov_pid, price, user_price FROM plans WHERE prov_src='ofc'")}
+    groups = []
+    for p in ofc_visible(cat):
+        plans = []
+        for pl in p.get("plans") or []:
+            plans.append(dict(pid=str(pl["plan_id"]), name=pl.get("name") or "", cost=float(pl.get("price") or 0),
+                              avail=pl.get("available", True), mine=mine.get(str(pl["plan_id"]))))
+        groups.append(dict(id=p.get("product_id"), name=(p.get("name") or "Product").strip(), plans=plans,
+                           added=sum(1 for x in plans if x["mine"])))
+    api_new_sort("ofc", groups)
+    try:
+        ap_st = json.loads(get_setting("auto_price_status_lic", "") or "null")
+    except ValueError:
+        ap_st = None
+    return render_template("admin_ofc_products.html", groups=groups, cat=cat, mr=mr0, mu=mu0, page="ofc",
+                           ap=ap_conf_src("ofc"), ap_st=ap_st, n_new=sum(1 for g in groups if g["new"]),
+                           ids_text=", ".join(map(str, ofc_ids())))
 
 
 # ---------------------------------------------------------------- admin: ELITE API (EliteHaxX: token -> connect, balance, plan ids)
@@ -6365,7 +6715,7 @@ def schedule_emoji_backup():
 # ---------------------------------------------------------------- AUTO PRICE PROTECTION (v16.1)
 # When Tahir API or VIP Seller Hub RAISES the price of a plan that is imported here, the selling prices
 # (reseller + user) are raised automatically so they are never below  new provider cost + X %.
-# Prices are only ever raised by this feature, never lowered. Runs in the background + "Check now" button.
+# Prices follow the provider both UP and DOWN. Runs in the background + "Check now" button.
 _ap_lock = threading.Lock()
 
 
@@ -6380,7 +6730,7 @@ def ap_conf_src(src):
     """v18.8: settings for one API. VIP Seller Hub has its own switch + % (set on its All Products page);
     until they are saved there it uses the same values as the Auto Price page."""
     cf = ap_conf()
-    if src in ("vsh", "lic"):
+    if src in ("vsh", "lic", "ofc"):
         g = cf
         cf = dict(cf)
         cf["on"] = get_setting("%s_auto_price_on" % src, "1" if g["on"] else "0") != "0"
@@ -6401,6 +6751,11 @@ def _ap_costs(src, cat=None):
             return None
         cat = cat or lic_load_catalog(refresh=True)
         return {str(pl["plan_id"]): float(pl.get("price") or 0) for p in cat.get("products", []) for pl in p.get("plans") or []}
+    if src == "ofc":
+        if not ofc_token() or not ofc_base():
+            return None
+        cat = cat or ofc_load_catalog(refresh=True)
+        return {str(pl["plan_id"]): float(pl.get("price") or 0) for p in cat.get("products", []) for pl in p.get("plans") or []}
     if not vsh_token():
         return None
     cat = cat or vsh_load_catalog(refresh=True)
@@ -6420,7 +6775,7 @@ def auto_price_run(force=False, only=None, cats=None):
         cats = cats or {}
         changes, errors, checked = [], [], 0
         ran = False
-        for src, label in (("tahir", "Tahir API"), ("vsh", "VIP Seller Hub"), ("lic", "License API")):
+        for src, label in (("tahir", "Tahir API"), ("vsh", "VIP Seller Hub"), ("lic", "License API"), ("ofc", "Official API")):
             if only and src != only:
                 continue
             cf = ap_conf_src(src)
@@ -6443,15 +6798,25 @@ def auto_price_run(force=False, only=None, cats=None):
                 old = float(pl["cost"] or 0)
                 if abs(new - old) < 0.005:
                     continue
-                if old <= 0 or new < old or not (cf["on"] or force):   # first time seen, or provider got cheaper:
+                if old <= 0 or not (cf["on"] or force):   # first time seen, or auto price is OFF:
                     q("UPDATE plans SET cost=? WHERE id=?", (new, pl["id"]), commit=True)   # remember cost only
                     continue
                 cur_rp = float(pl["price"] or 0)
                 cur_up = float(user_price_of(pl))
-                new_rp = max(cur_rp, round(new * (1 + cf["pr"] / 100.0), 2))
-                new_up = max(cur_up, round(new * (1 + cf["pu"] / 100.0), 2))
+                floor_rp = round(new * (1 + cf["pr"] / 100.0), 2)
+                floor_up = round(new * (1 + cf["pu"] / 100.0), 2)
+                if new > old:
+                    new_rp, new_up = max(cur_rp, floor_rp), max(cur_up, floor_up)
+                else:   # provider got cheaper: take the same Rs off our price, never below cost + %, never raise
+                    drop = old - new
+                    new_rp = min(cur_rp, max(round(cur_rp - drop, 2), floor_rp))
+                    new_up = min(cur_up, max(round(cur_up - drop, 2), floor_up))
                 q("UPDATE plans SET cost=?, price=?, user_price=? WHERE id=?", (new, new_rp, new_up, pl["id"]), commit=True)
-                q("UPDATE custom_prices SET price=? WHERE plan_id=? AND price<?", (new_rp, pl["id"], new_rp), commit=True)
+                if new > old:
+                    q("UPDATE custom_prices SET price=? WHERE plan_id=? AND price<?", (new_rp, pl["id"], new_rp), commit=True)
+                else:
+                    q("UPDATE custom_prices SET price=MIN(price, MAX(ROUND(price-?,2), ?)) WHERE plan_id=?",
+                      (old - new, floor_rp, pl["id"]), commit=True)
                 changes.append(dict(src=label, product=pl["pname"], plan=pl["name"], old_cost=old, new_cost=new,
                                     old_rp=cur_rp, new_rp=new_rp, old_up=cur_up, new_up=new_up))
         if not ran and not force:
@@ -6468,18 +6833,22 @@ def auto_price_run(force=False, only=None, cats=None):
             stamped = [dict(c, ts=st["ts"]) for c in changes]
             set_setting("auto_price_log", json.dumps((stamped + old_log)[:60]))
             if tg_admin():
-                lines = ["<blockquote>\U0001F4C8 <b>PRICE AUTO-UPDATED</b></blockquote>",
-                         "Provider raised %d plan price(s). Your selling prices were raised automatically:" % len(changes)]
-                for c in changes[:12]:
-                    lines.append("\n<b>%s</b> - %s (%s)\nProvider: %.2f \u2192 %.2f INR\nReseller: %.2f \u2192 %.2f INR\nUser: %.2f \u2192 %.2f INR"
-                                 % (esc(c["product"]), esc(c["plan"]), esc(c["src"]), c["old_cost"], c["new_cost"],
-                                    c["old_rp"], c["new_rp"], c["old_up"], c["new_up"]))
-                if len(changes) > 12:
-                    lines.append("\n...and %d more (see Admin > Auto Price)" % (len(changes) - 12))
-                try:
-                    bot.send(tg_admin(), "\n".join(lines), what="auto price update")
-                except Exception as e:
-                    print("[auto-price] telegram failed:", e)
+                for up, head in ((True, "\U0001F4C8 <b>PRICE INCREASED</b>"), (False, "\U0001F4C9 <b>PRICE DECREASED</b>")):
+                    part = [c for c in changes if (c["new_cost"] > c["old_cost"]) == up]
+                    if not part:
+                        continue
+                    lines = ["<blockquote>%s</blockquote>" % head, "Provider %s %d plan price(s). Your selling prices:"
+                             % ("raised" if up else "lowered", len(part))]
+                    for c in part[:12]:
+                        lines.append("\n<b>%s</b> - %s (%s)\nProvider: %.2f \u2192 %.2f INR\nReseller: %.2f \u2192 %.2f INR\nUser: %.2f \u2192 %.2f INR"
+                                     % (esc(c["product"]), esc(c["plan"]), esc(c["src"]), c["old_cost"], c["new_cost"],
+                                        c["old_rp"], c["new_rp"], c["old_up"], c["new_up"]))
+                    if len(part) > 12:
+                        lines.append("\n...and %d more (see Admin > Auto Price)" % (len(part) - 12))
+                    try:
+                        bot.send(tg_admin(), "\n".join(lines), what="auto price update")
+                    except Exception as e:
+                        print("[auto-price] telegram failed:", e)
         return st
     finally:
         _ap_lock.release()
@@ -6517,7 +6886,7 @@ def admin_auto_price():
             elif st["errors"]:
                 flash("Checked %d plan(s), %d raised. Problem: %s" % (st["checked"], st["changed"], "; ".join(st["errors"])), "err")
             else:
-                flash("Checked %d plan(s). Prices raised: %d." % (st["checked"], st["changed"]), "ok")
+                flash("Checked %d plan(s). Prices changed: %d." % (st["checked"], st["changed"]), "ok")
         return redirect("/admin/auto-price")
     try:
         st = json.loads(get_setting("auto_price_status", "") or "null")
@@ -7142,7 +7511,7 @@ except Exception as _e:
     print("[admin-user] %s" % _e)
 import extras  # noqa: E402
 extras.setup(app, q=q, get_setting=get_setting, set_setting=set_setting, admin_required=admin_required,
-             api_enabled=api_enabled, status={"tahir": prov_status, "vsh": vsh_status, "lic": lic_status}, rates={"tahir": tahir_rate, "vsh": vsh_rate, "lic": lic_rate}, resync=lambda: auto_price_run(),
+             api_enabled=api_enabled, status={"tahir": prov_status, "vsh": vsh_status, "lic": lic_status, "ofc": ofc_status}, rates={"tahir": tahir_rate, "vsh": vsh_rate, "lic": lic_rate, "ofc": ofc_rate}, resync=lambda: auto_price_run(),
              send=lambda text: bool(tg_admin()) and bot.send(tg_admin(), text, what="low API balance"))
 
 # ---- RESET SYSTEM (per-product reset API) -> resetsys.py

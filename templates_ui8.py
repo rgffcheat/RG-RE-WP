@@ -50,7 +50,7 @@ _p = (_v.replace(VTABS, LTABS).replace("VIP Seller Hub &mdash; All Products", "L
         .replace("/admin/vsh/products", "/admin/lic/products")
         .replace("Auto Price (VIP Seller Hub)", "Auto Price (License API)")
         .replace("Auto price for VIP Seller Hub is ON", "Auto price for License API is ON")
-        .replace("When VIP Seller Hub RAISES", "When the License API RAISES")
+        .replace("When VIP Seller Hub CHANGES", "When the License API CHANGES")
         .replace("Check VIP prices now", "Check License API prices now")
         .replace("the price on VIP Seller Hub", "the price on the License API")
         .replace("Import ALL products from VIP Seller Hub?", "Import ALL shown products from the License API?")
@@ -180,3 +180,21 @@ T["admin_security.html"] = """{% extends 'abase.html' %}{% block c %}<h2>{{ic('s
 {% endif %}</div>{% endblock %}"""
 
 TEMPLATES = T
+
+
+# ======================= OFFICIAL API (same protocol as License API, own link / token / products) =======================
+def _ofc(s):
+    for a, b in (("/admin/lic", "/admin/ofc"), ("License API", "Official API"), ("licensepanel.shop", "officialreseller.shop")):
+        s = s.replace(a, b)
+    return s
+
+
+T["admin_ofc.html"] = _ofc(T["admin_lic.html"])
+T["admin_ofc_products.html"] = _ofc(T["admin_lic_products.html"])
+_old = '<a href="/admin/lic" class="{{\'on\' if page==\'lic\'}}">License API</a>'
+assert _old in T["abase.html"]
+T["abase.html"] = T["abase.html"].replace(
+    _old, _old + '<a href="/admin/ofc" class="{{\'on\' if page==\'ofc\'}}">Official API</a>', 1)
+_a, _b = "('License API' if pl.prov_src=='lic' else ", "('License API' if pl.prov_src=='lic' else 'Official API' if pl.prov_src=='ofc' else "
+for _k in list(T):
+    T[_k] = T[_k].replace(_a, _b)

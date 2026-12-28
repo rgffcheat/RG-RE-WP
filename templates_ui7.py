@@ -36,7 +36,7 @@ T["admin_vsh.html"] = """{% extends 'abase.html' %}{% block c %}{% set page2='c'
 
 T["admin_vsh_products.html"] = """{% extends 'abase.html' %}{% block c %}{% set page2='p' %}<h2>{{ic('box',24)}} VIP Seller Hub &mdash; All Products</h2>""" + VTABS + """
 <div class=card><h3>{{ic('wallet',20)}} Auto Price (VIP Seller Hub) <span class="pill {{'a' if ap.on else 'e'}}">{{'ON' if ap.on else 'OFF'}}</span></h3>
-<p class=mu>When VIP Seller Hub RAISES the price of a plan you imported, your Reseller and User prices go up automatically so they are never below <b>new price + the % below</b>. Prices are only raised, never lowered. Checked every {{ap.mins}} minutes and every time this list refreshes.</p>
+<p class=mu>When VIP Seller Hub CHANGES the price of a plan you imported, your Reseller and User prices go up or down automatically and are never below <b>new price + the % below</b>. Admin gets a Telegram message. Checked every {{ap.mins}} minutes and every time this list refreshes.</p>
 <form method=post><input type=hidden name=action value=ap_save>
 <label style="display:flex;gap:8px;align-items:center;margin:8px 0"><input type=checkbox name=ap_on value=1 style="width:auto" {{'checked' if ap.on}}> Auto price for VIP Seller Hub is ON</label>
 <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">
@@ -112,9 +112,9 @@ T["abase.html"] = T["abase.html"].replace(
     _old2, _old2 + '<a href="/admin/auto-price" class="{{\'on\' if page==\'autoprice\'}}">Auto Price</a>', 1)
 
 T["admin_auto_price.html"] = """{% extends 'abase.html' %}{% block c %}<h2>{{ic('wallet',24)}} Auto Price</h2>
-<div class=card><h3>Provider price goes UP &rarr; your price goes up automatically</h3>
+<div class=card><h3>Provider price changes &rarr; your price changes automatically</h3>
 <p class=mu>Every <b>{{cf.mins}}</b> minutes the panel checks Tahir API and VIP Seller Hub. If a provider raises the price of a plan you imported,
-your selling price is raised so it is never below <b>new provider price + the % below</b>. Prices are only raised, never lowered. Reseller and User prices both update.</p>
+your selling price follows (up or down) and is never below <b>new provider price + the % below</b>. Admin gets a Telegram message. Reseller and User prices both update.</p>
 <p class=mu>VIP Seller Hub has its own ON/OFF and % on <a href="/admin/vsh/products">VIP Seller Hub &rarr; All Products</a> (until you save them there, the values below are used).</p>
 <form method=post><input type=hidden name=action value=save>
 <label style="display:flex;gap:8px;align-items:center;margin:10px 0"><input type=checkbox name=on value=1 {{'checked' if cf.on}}> Auto price is ON</label>

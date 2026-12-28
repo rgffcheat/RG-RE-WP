@@ -23,7 +23,7 @@ def norm(s):
 
 
 _DROP = re.compile(r"\[[^\]]*\]|\([^)]*\)")
-_WORDS = re.compile(r"\b(vip|tahir|api|hub|seller|vsh|lic|license|key|keys|panel)\b")
+_WORDS = re.compile(r"\b(vip|tahir|api|hub|seller|vsh|lic|license|official|key|keys|panel)\b")
 
 
 def loose(s):

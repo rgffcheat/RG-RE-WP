@@ -21,7 +21,7 @@ def out_of_stock(src, pid):
 def watch():
     while True:
         time.sleep(120)
-        for src, load in (("tahir", "load_catalog"), ("vsh", "vsh_load_catalog"), ("lic", "lic_load_catalog"), ("elite", "elite_load_catalog")):
+        for src, load in (("tahir", "load_catalog"), ("vsh", "vsh_load_catalog"), ("lic", "lic_load_catalog"), ("elite", "elite_load_catalog"), ("ofc", "ofc_load_catalog")):
             try:
                 if A["api_enabled"](src):
                     A[load](refresh=True)
@@ -45,10 +45,10 @@ def delivery_failed(user, product, plan, price, why, refunded):
 
 
 def catalog_of(src):
-    if src not in ("tahir", "vsh", "lic"):
-        raise Err("Source must be tahir, vsh or lic.")
+    if src not in ("tahir", "vsh", "lic", "ofc"):
+        raise Err("Source must be tahir, vsh, lic or ofc.")
     try:
-        return A[{"tahir": "load_catalog", "vsh": "vsh_load_catalog", "lic": "lic_load_catalog"}[src]](refresh=True)
+        return A[{"tahir": "load_catalog", "vsh": "vsh_load_catalog", "lic": "lic_load_catalog", "ofc": "ofc_load_catalog"}[src]](refresh=True)
     except Exception as e:
         raise Err("Provider did not answer: %s" % str(e)[:100])
 
@@ -96,7 +96,7 @@ def e_import(p):
 
 # ---------------------------------------------------------------- rebuild_products: delete ALL products and add the same ones again
 def _srcs():
-    return ("tahir", "vsh", "lic")
+    return ("tahir", "vsh", "lic", "ofc")
 
 
 def _cols(c, t):
@@ -298,7 +298,7 @@ def e_botbk(p):
     return "✅ " + msg, "bot backup: " + msg
 
 
-SRC = _prop(S, "Provider", ["tahir", "vsh", "lic"])
+SRC = _prop(S, "Provider", ["tahir", "vsh", "lic", "ofc"])
 NEW = [
     _tool("import_products", "Prepare: add a product with all plans from the Tahir or VIP Seller Hub API.",
           {"source": SRC, "product": _prop(S, "Provider product name"), "reseller_pct": _prop(N, "Profit % for reseller price"),

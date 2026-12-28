@@ -1,3 +1,7 @@
+---- v42: OFFICIAL API ----
+Auto Price now follows the provider DOWN too, with a Telegram message for increase and for decrease.
+Admin > API Connections > Official API: server link + API token -> Connect, Check Balance, All Products, Product IDs box, import with %.
+
 ---- v11: ELITE API + ADMIN LOGIN CHANGE (username / password with a Telegram code) ----
 ELITE API (EliteHaxX reseller API)  -> Admin > Elite API (new menu item)
  * Type the Server link once + the API token (ehx_...) and press Connect: "Connect successful" + balance in Coins. "Check Balance" button, ON/OFF switch.
