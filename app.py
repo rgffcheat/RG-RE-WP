@@ -6139,7 +6139,8 @@ def admin_branding():
 # ---------------------------------------------------------------- admin: backup / restore
 RESTORE_KEEP = ("tg_token", "tg_admin", "adm_linked", "tg_link_required")
 BACKUP_TABLES = ["products", "plans", "resellers", "custom_prices", "license_keys", "stock", "settings",
-                 "topups", "broadcasts", "broadcast_reads", "devices", "sub_markup", "sub_hidden", "sub_log", "id_memory"]      # music has its OWN backup (below)
+                 "topups", "broadcasts", "broadcast_reads", "devices", "sub_markup", "sub_hidden", "sub_log", "id_memory",
+                 "sec_contact", "sec_trust", "sec_pref"]      # music has its OWN backup (below)
 
 
 @app.route("/admin/backup")
@@ -6301,7 +6302,11 @@ def admin_backup_restore():
     try:
         c.execute("BEGIN IMMEDIATE")
         keep = {r_["k"]: r_["v"] for r_ in c.execute("SELECT k,v FROM settings WHERE k IN (%s)" % ",".join("?" * len(RESTORE_KEEP)), RESTORE_KEEP)}
+        # Telegram links: remembered here so that an older backup without them does not remove anyone's link
+        links = {(r_["id"], r_["username"]): r_["tg_chat"] for r_ in c.execute("SELECT id,username,tg_chat FROM resellers WHERE tg_chat<>''")}
         for t in reversed(BACKUP_TABLES):
+            if t.startswith("sec_") and t not in tables:
+                continue                  # old backup: keep the saved devices / OTP choice of this server
             c.execute("DELETE FROM %s" % t)
         total = 0
         for t in BACKUP_TABLES:          # table names come from the fixed list above
@@ -6318,7 +6323,8 @@ def admin_backup_restore():
         for k_, v_ in keep.items():                  # this server's bot token / admin chat stay as they are
             if v_:
                 c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)", (k_, v_))
-        c.execute("UPDATE resellers SET tg_chat=''")  # a backup never brings reseller / user Telegram links back
+        for (rid_, name_), chat_ in links.items():
+            c.execute("UPDATE resellers SET tg_chat=? WHERE id=? AND username=? AND COALESCE(tg_chat,'')=''", (chat_, rid_, name_))
         c.execute("DELETE FROM tg_link")
         c.execute("COMMIT")
         _SET_CACHE.clear()
@@ -6432,8 +6438,6 @@ def _v17_schema():
             for n_, r_ in enumerate(c.execute("SELECT id FROM music ORDER BY id").fetchall(), 1):
                 c.execute("UPDATE music SET pos=? WHERE id=?", (n_, r_[0]))
         c.execute("CREATE TABLE IF NOT EXISTS tg_link(token TEXT PRIMARY KEY, rid INTEGER NOT NULL, ts INTEGER NOT NULL)")
-        c.execute("UPDATE resellers SET tg_chat='' WHERE tg_chat IS NOT NULL AND tg_chat<>''")     # v17.10: no reseller/user Telegram links
-        c.execute("DELETE FROM tg_link")
         c.execute("CREATE TABLE IF NOT EXISTS adm_devices(id INTEGER PRIMARY KEY, dev_id TEXT NOT NULL, label TEXT, ip TEXT, "
                   "status TEXT NOT NULL DEFAULT 'pending', created INTEGER NOT NULL, decided INTEGER, last_seen INTEGER)")
         c.commit()
@@ -7563,6 +7567,8 @@ adminmenu.organize(TEMPLATES)          # last, so every link added above is incl
 
 import sys, secure  # noqa: E402
 secure.install(sys.modules[__name__])
+import gate
+gate.install(sys.modules[__name__])
 import money  # noqa: E402
 money.install(sys.modules[__name__])
 import notify  # noqa: E402

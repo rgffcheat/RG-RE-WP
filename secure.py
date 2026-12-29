@@ -1,8 +1,13 @@
-"""Private reseller-only security: Telegram link -> new-device code (trusted 30 days) -> login OTP on later logins."""
-import html, re, secrets, threading, time, sys
+"""Private reseller-only security: Telegram link -> new-device code (remembered permanently) -> login OTP on later logins."""
+import hashlib, html, re, secrets, threading, time, sys
 from flask import request, session, redirect, render_template, flash
 
-TRUST_DAYS, CODE_MIN = 30, 10
+CODE_MIN = 10
+FOREVER = 4102444800            # a verified browser stays verified (until the password changes)
+
+
+def _fp(r):                     # does not depend on SECRET_KEY, so it survives redeploys and restores
+    return hashlib.sha256(r["pw"].encode()).hexdigest()[:32]
 LINE = "\u2501" * 18
 
 
@@ -55,7 +60,7 @@ def install(A):
         i = info()
         if p["kind"] == "device":
             code = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ") for _ in range(2)) + "%04d" % secrets.randbelow(10000)
-            title, extra = "\U0001F6E1 <b>Security Verification</b>", "\n\u23F1 <b>Access validity:</b> %d days" % TRUST_DAYS
+            title, extra = "\U0001F6E1 <b>Security Verification</b>", "\n\u23F1 <b>Access validity:</b> this device is remembered"
         else:
             code, title, extra = "%06d" % secrets.randbelow(1000000), "\U0001F510 <b>Login OTP</b>", ""
         body = ("\U0001F511 <b>Security Code</b>\n\u2193\n<blockquote><code>%%s</code></blockquote>\n"
@@ -95,7 +100,7 @@ def install(A):
         session.clear()
         chat = (r["tg_chat"] or "").strip()
         t = q("SELECT * FROM sec_trust WHERE rid=? AND dev=?", (r["id"], dev), one=True)
-        trusted = bool(chat and t and t["exp"] > time.time() and t["fp"] == A.pw_fp(r))
+        trusted = bool(chat and t and t["fp"] in (_fp(r), A.pw_fp(r)))     # pw_fp: rows saved by the old version
         off = q("SELECT otp_off FROM sec_pref WHERE rid=?", (r["id"],), one=True)
         p = dict(rid=r["id"], dev=dev, ts=int(time.time()), kind="login" if trusted else "device", chat=chat)
         if trusted and off and off["otp_off"] and contact_of(r["id"]):
@@ -110,12 +115,11 @@ def install(A):
         url = A.finish_login(r, p["dev"])
         session["sec"] = 1
         log(r, "login success", i)
-        exp = i["ts"] + TRUST_DAYS * 86400
         if p["kind"] == "device":
-            q("INSERT OR REPLACE INTO sec_trust(rid,dev,fp,exp) VALUES(?,?,?,?)", (r["id"], p["dev"], A.pw_fp(r), exp), commit=True)
+            q("INSERT OR REPLACE INTO sec_trust(rid,dev,fp,exp) VALUES(?,?,?,?)", (r["id"], p["dev"], _fp(r), FOREVER), commit=True)
             title, extra = "\u2705 <b>ACCESS GRANTED SUCCESSFULLY</b>", (
                 "\n\n\U0001F6AB <b>SECURITY INFO</b>\n\U0001F6E1 Your browser access is securely verified\n"
-                "\u23F1 Browser access expires on %s\n\U0001F6E1 Verification is required again after expiry or in a new browser" % A.fmt(exp))
+                "\U0001F6E1 Verification is asked again only on a new device or after a password change")
         else:
             title, extra = "\u2705 <b>LOGIN SUCCESSFUL</b>", ""
         text = wrap(title, "\U0001F389 <b>Welcome! Your session is now active</b>\n\n" + details(i) + extra)
@@ -205,6 +209,13 @@ def install(A):
     def _sec_gate():                      # any session not made by this system (old ones, user accounts) is ended
         if session.get("rid") and not session.get("sec"):
             session.clear()
+
+    @A.app.after_request
+    def _keep_device(resp):           # browsers expire cookies: renew the device cookie while it is in use
+        dev = request.cookies.get("rgd", "")
+        if session.get("rid") and request.method == "GET" and request.path == "/dashboard" and re.fullmatch(r"[0-9a-f]{32}", dev):
+            resp.set_cookie("rgd", dev, max_age=34560000, httponly=True, samesite="Lax", secure=request.is_secure)
+        return resp
 
     A.app.jinja_env.globals.update(contact_of=contact_of)
 
